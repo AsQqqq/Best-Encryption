@@ -1,5 +1,7 @@
 # Builds Best Encryption for macOS, Linux and Windows on every push to main
 # and publishes the binaries as a regular (non-draft) GitHub release.
+# Nothing is released unless all tests (including the golden vectors that
+# freeze the vault format) pass first.
 #
 # Version: v1.0.<run number>, e.g. v1.0.7. The tag is created automatically.
 
@@ -22,8 +24,27 @@ env:
   VERSION: v1.0.${{ github.run_number }}
 
 jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 ./...
+
   build:
     name: Build ${{ matrix.target }}
+    needs: test
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
@@ -54,10 +75,6 @@ jobs:
             linux-arm64)   sudo apt-get install -y --no-install-recommends g++-aarch64-linux-gnu ;;
             windows-amd64) sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64 ;;
           esac
-
-      - name: Vet
-        if: matrix.target == 'linux-amd64'
-        run: go vet ./...
 
       - name: Build
         run: |

@@ -1,61 +1,55 @@
-// Package vault implements the encrypted container format.
+// Package vault implements the Best Encryption container formats.
 //
-// Security model: the program is fully open; all secrecy comes from the seed
-// phrase. The phrase is stretched with Argon2id (memory-hard, which makes
-// brute force expensive on GPUs/ASICs) together with a random salt, and the
-// resulting 256-bit key encrypts the text with XChaCha20-Poly1305
-// (authenticated encryption: a wrong phrase or any modification of the vault
-// is detected and nothing is revealed).
+// Three kinds of containers exist (see FORMAT.md for the full specification):
 //
-// Binary layout (all integers big-endian):
+//   - phrase vault ("BEV1"): text encrypted with a key derived from a seed
+//     phrase with Argon2id;
+//   - key file vault ("BEK1"): same, but the key is derived from the seed
+//     phrase AND a key file, both are required to decrypt;
+//   - shares ("BES1"): text encrypted with a random key that is split with
+//     Shamir's secret sharing; any K of N shares restore the text.
 //
-//	magic     4  bytes  "BEV1" (vaults made before the rename: "CBV1")
-//	time      4  bytes  Argon2id iterations
-//	memory    4  bytes  Argon2id memory in KiB
-//	threads   1  byte   Argon2id parallelism
-//	salt      32 bytes  random
-//	nonce     24 bytes  random
-//	payload   N  bytes  XChaCha20-Poly1305 ciphertext + 16-byte tag
+// Encryption is XChaCha20-Poly1305 everywhere: a wrong secret or any change
+// of the data is detected and nothing is revealed. The plaintext is framed as
+// a 4-byte length, the text and zero padding up to a multiple of 256 bytes,
+// so containers do not reveal the exact text length.
 //
-// The whole header is authenticated as associated data. The plaintext is
-// framed as a 4-byte length followed by the text and zero padding up to a
-// multiple of 256 bytes, so the vault does not reveal the exact text length
-// (e.g. 12 vs 24 seed words look the same).
+// Seed phrases are normalized to Unicode NFC before key derivation, so the
+// same phrase typed on different systems always gives the same key.
 package vault
 
 import (
 	"bytes"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
-	"unicode"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/text/unicode/norm"
 
 	"bestencryption/internal/securemem"
 )
 
 const (
-	magic            = "BEV1"
-	legacyMagic      = "CBV1" // vaults made before the rename; read-only
+	magicPhrase  = "BEV1"
+	magicKeyFile = "BEK1"
+	magicShare   = "BES1"
+	// Phrase vaults created before the project was renamed. Read-only.
+	magicLegacy = "CBV1"
+
+	magicSize        = 4
 	saltSize         = 32
 	keySize          = chacha20poly1305.KeySize
 	nonceSize        = chacha20poly1305.NonceSizeX
+	tagSize          = chacha20poly1305.Overhead
 	lengthPrefixSize = 4
 	paddingBlock     = 256
-	headerSize       = len(magic) + 4 + 4 + 1 + saltSize + nonceSize
 
-	armorBegin = "-----BEGIN BEST ENCRYPTION VAULT-----"
-	armorEnd   = "-----END BEST ENCRYPTION VAULT-----"
-
-	// Armor lines of vaults made before the rename; accepted when reading.
-	legacyArmorBegin = "-----BEGIN CRYPTOBUILD VAULT-----"
-	legacyArmorEnd   = "-----END CRYPTOBUILD VAULT-----"
-	armorWidth       = 64
+	// Header of phrase and key file vaults:
+	// magic | time | memory | threads | salt | nonce
+	vaultHeaderSize = magicSize + 4 + 4 + 1 + saltSize + nonceSize
 
 	// MaxPlaintextSize limits the size of the text that can be encrypted.
 	MaxPlaintextSize = 16 << 20
@@ -67,13 +61,57 @@ const (
 )
 
 var (
-	ErrEmptyPassphrase = errors.New("seed phrase must not be empty")
-	ErrEmptyPlaintext  = errors.New("nothing to encrypt")
-	ErrTooLarge        = errors.New("text is too large")
-	ErrMalformed       = errors.New("vault data is malformed or truncated")
-	ErrUnknownFormat   = errors.New("not a Best Encryption vault")
-	ErrDecrypt         = errors.New("wrong seed phrase or the vault was modified")
+	ErrEmptyPassphrase  = errors.New("seed phrase must not be empty")
+	ErrEmptyPlaintext   = errors.New("nothing to encrypt")
+	ErrTooLarge         = errors.New("text is too large")
+	ErrMalformed        = errors.New("data is malformed or truncated")
+	ErrUnknownFormat    = errors.New("not a Best Encryption vault or share")
+	ErrDecrypt          = errors.New("wrong seed phrase or the vault was modified")
+	ErrDecryptKeyFile   = errors.New("wrong seed phrase, wrong key file, or the vault was modified")
+	ErrKeyFileRequired  = errors.New("this vault was created with a key file; the key file is required")
+	ErrKeyFileNotUsed   = errors.New("this vault was created without a key file")
+	ErrNotAVault        = errors.New("this is a share, not a vault; restore it from shares")
+	ErrNotAShare        = errors.New("this is a vault, not a share")
+	ErrMultipleBlocks   = errors.New("expected one vault, found several blocks")
+	ErrNothingToDecrypt = errors.New("no vault or share found in the input")
 )
+
+// Kind identifies a container type.
+type Kind int
+
+const (
+	KindUnknown Kind = iota
+	KindPhrase
+	KindKeyFile
+	KindShare
+)
+
+func (k Kind) String() string {
+	switch k {
+	case KindPhrase:
+		return "seed phrase"
+	case KindKeyFile:
+		return "seed phrase + key file"
+	case KindShare:
+		return "share"
+	default:
+		return "unknown"
+	}
+}
+
+// KindOf detects the container type from its magic bytes.
+func KindOf(blob []byte) Kind {
+	switch {
+	case bytes.HasPrefix(blob, []byte(magicPhrase)), bytes.HasPrefix(blob, []byte(magicLegacy)):
+		return KindPhrase
+	case bytes.HasPrefix(blob, []byte(magicKeyFile)):
+		return KindKeyFile
+	case bytes.HasPrefix(blob, []byte(magicShare)):
+		return KindShare
+	default:
+		return KindUnknown
+	}
+}
 
 // Params are the Argon2id cost parameters. They are stored in every vault,
 // so they can be raised in the future without breaking old vaults.
@@ -100,23 +138,98 @@ func (p Params) validate() error {
 	return nil
 }
 
-// Encrypt seals plaintext with a key derived from passphrase and returns the
-// binary vault.
+// ---------------------------------------------------------------------------
+// Phrase and key file vaults
+// ---------------------------------------------------------------------------
+
+// Encrypt seals plaintext with a key derived from the seed phrase.
 func Encrypt(plaintext, passphrase []byte, p Params) ([]byte, error) {
+	return sealVault(magicPhrase, plaintext, passphrase, nil, p, true)
+}
+
+// EncryptWithKeyFile seals plaintext with a key derived from the seed phrase
+// and the key file. Both are required to decrypt.
+func EncryptWithKeyFile(plaintext, passphrase []byte, kf *KeyFile, p Params) ([]byte, error) {
+	if kf == nil || kf.digest == nil {
+		return nil, ErrEmptyKeyFile
+	}
+	return sealVault(magicKeyFile, plaintext, passphrase, kf, p, true)
+}
+
+// Decrypt opens a phrase vault. The returned buffer holds the original text
+// and must be destroyed by the caller.
+func Decrypt(blob, passphrase []byte) (*securemem.Buffer, error) {
+	switch KindOf(blob) {
+	case KindPhrase:
+		return openVault(blob, passphrase, nil)
+	case KindKeyFile:
+		return nil, ErrKeyFileRequired
+	case KindShare:
+		return nil, ErrNotAVault
+	default:
+		return nil, ErrUnknownFormat
+	}
+}
+
+// DecryptWithKeyFile opens a key file vault.
+func DecryptWithKeyFile(blob, passphrase []byte, kf *KeyFile) (*securemem.Buffer, error) {
+	if kf == nil || kf.digest == nil {
+		return nil, ErrEmptyKeyFile
+	}
+	switch KindOf(blob) {
+	case KindKeyFile:
+		return openVault(blob, passphrase, kf)
+	case KindPhrase:
+		return nil, ErrKeyFileNotUsed
+	case KindShare:
+		return nil, ErrNotAVault
+	default:
+		return nil, ErrUnknownFormat
+	}
+}
+
+// PeekParams returns the Argon2id parameters stored in a vault without
+// decrypting it. A public service uses it to refuse vaults crafted with
+// huge cost parameters before spending memory and CPU on them.
+func PeekParams(blob []byte) (Params, error) {
+	if k := KindOf(blob); k != KindPhrase && k != KindKeyFile {
+		if k == KindShare {
+			return Params{}, ErrNotAVault
+		}
+		return Params{}, ErrUnknownFormat
+	}
+	if len(blob) < vaultHeaderSize {
+		return Params{}, ErrMalformed
+	}
+	p := readParams(blob)
+	if err := p.validate(); err != nil {
+		return Params{}, err
+	}
+	return p, nil
+}
+
+func readParams(blob []byte) Params {
+	return Params{
+		Time:      binary.BigEndian.Uint32(blob[magicSize:]),
+		MemoryKiB: binary.BigEndian.Uint32(blob[magicSize+4:]),
+		Threads:   blob[magicSize+8],
+	}
+}
+
+// sealVault builds a phrase or key file vault. normalize is false only in
+// tests that recreate vaults made before NFC normalization was introduced.
+func sealVault(magic string, plaintext, passphrase []byte, kf *KeyFile, p Params, normalize bool) ([]byte, error) {
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
 	if len(passphrase) == 0 {
 		return nil, ErrEmptyPassphrase
 	}
-	if len(plaintext) == 0 {
-		return nil, ErrEmptyPlaintext
-	}
-	if len(plaintext) > MaxPlaintextSize {
-		return nil, ErrTooLarge
+	if err := checkPlaintext(plaintext); err != nil {
+		return nil, err
 	}
 
-	header := make([]byte, headerSize)
+	header := make([]byte, vaultHeaderSize)
 	off := copy(header, magic)
 	binary.BigEndian.PutUint32(header[off:], p.Time)
 	off += 4
@@ -134,17 +247,111 @@ func Encrypt(plaintext, passphrase []byte, p Params) ([]byte, error) {
 		return nil, fmt.Errorf("random nonce: %w", err)
 	}
 
-	key, err := deriveKey(passphrase, salt, p)
+	phrase := passphrase
+	if normalize {
+		phrase = normalizePassphrase(passphrase)
+		defer securemem.Wipe(phrase)
+	}
+	key, err := deriveKey(phrase, salt, p, kf)
 	if err != nil {
 		return nil, err
 	}
 	defer key.Destroy()
 
-	aead, err := chacha20poly1305.NewX(key.Bytes())
+	return sealPayload(key.Bytes(), header, nonce, plaintext)
+}
+
+func openVault(blob, passphrase []byte, kf *KeyFile) (*securemem.Buffer, error) {
+	if len(passphrase) == 0 {
+		return nil, ErrEmptyPassphrase
+	}
+	if len(blob) < vaultHeaderSize+lengthPrefixSize+tagSize {
+		return nil, ErrMalformed
+	}
+	if len(blob) > vaultHeaderSize+maxFramedSize()+tagSize {
+		return nil, ErrTooLarge
+	}
+	p := readParams(blob)
+	if err := p.validate(); err != nil {
+		return nil, err
+	}
+	off := magicSize + 9
+	salt := blob[off : off+saltSize]
+	nonce := blob[off+saltSize : off+saltSize+nonceSize]
+	header := blob[:vaultHeaderSize]
+	ciphertext := blob[vaultHeaderSize:]
+
+	// Try the NFC form first (all current vaults). If the phrase as typed
+	// differs from its NFC form, also try it unchanged: vaults created
+	// before normalization was introduced used the raw bytes.
+	candidates := [][]byte{normalizePassphrase(passphrase)}
+	if !bytes.Equal(candidates[0], passphrase) {
+		candidates = append(candidates, passphrase)
+	}
+	defer securemem.Wipe(candidates[0])
+
+	for _, phrase := range candidates {
+		key, err := deriveKey(phrase, salt, p, kf)
+		if err != nil {
+			return nil, err
+		}
+		plain, err := openPayload(key.Bytes(), header, nonce, ciphertext)
+		key.Destroy()
+		if err == nil {
+			return plain, nil
+		}
+		if !errors.Is(err, errAuth) {
+			return nil, err
+		}
+	}
+	if kf != nil {
+		return nil, ErrDecryptKeyFile
+	}
+	return nil, ErrDecrypt
+}
+
+// normalizePassphrase returns the NFC form of the phrase in a new slice that
+// the caller must wipe.
+func normalizePassphrase(p []byte) []byte {
+	return norm.NFC.Append(make([]byte, 0, len(p)+8), p...)
+}
+
+func deriveKey(phrase, salt []byte, p Params, kf *KeyFile) (*securemem.Buffer, error) {
+	raw := argon2.IDKey(phrase, salt, p.Time, p.MemoryKiB, p.Threads, keySize)
+	defer securemem.Wipe(raw)
+	if kf == nil {
+		return securemem.FromBytes(raw)
+	}
+	return kf.combine(raw, salt)
+}
+
+// ---------------------------------------------------------------------------
+// Payload: framing, padding and authenticated encryption
+// ---------------------------------------------------------------------------
+
+// errAuth marks an authentication failure (wrong key or modified data).
+var errAuth = errors.New("authentication failed")
+
+func checkPlaintext(plaintext []byte) error {
+	if len(plaintext) == 0 {
+		return ErrEmptyPlaintext
+	}
+	if len(plaintext) > MaxPlaintextSize {
+		return ErrTooLarge
+	}
+	return nil
+}
+
+func maxFramedSize() int {
+	return roundUp(lengthPrefixSize+MaxPlaintextSize, paddingBlock)
+}
+
+// sealPayload frames, pads and encrypts plaintext and returns aad||ciphertext.
+func sealPayload(key, aad, nonce, plaintext []byte) ([]byte, error) {
+	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
 		return nil, err
 	}
-
 	framedSize := roundUp(lengthPrefixSize+len(plaintext), paddingBlock)
 	framed, err := securemem.New(framedSize)
 	if err != nil {
@@ -156,64 +363,29 @@ func Encrypt(plaintext, passphrase []byte, p Params) ([]byte, error) {
 	copy(buf[lengthPrefixSize:], plaintext)
 	// The rest of the buffer is already zero (fresh secure allocation).
 
-	out := make([]byte, headerSize, headerSize+framedSize+aead.Overhead())
-	copy(out, header)
-	return aead.Seal(out, nonce, buf, header), nil
+	out := make([]byte, len(aad), len(aad)+framedSize+tagSize)
+	copy(out, aad)
+	return aead.Seal(out, nonce, buf, aad), nil
 }
 
-// Decrypt opens a binary vault. The returned buffer holds the original text
-// and must be destroyed by the caller.
-func Decrypt(blob, passphrase []byte) (*securemem.Buffer, error) {
-	if len(passphrase) == 0 {
-		return nil, ErrEmptyPassphrase
-	}
-	overhead := chacha20poly1305.Overhead
-	if len(blob) < headerSize+lengthPrefixSize+overhead {
+// openPayload decrypts and unframes a payload into a secure buffer.
+func openPayload(key, aad, nonce, ciphertext []byte) (*securemem.Buffer, error) {
+	if len(ciphertext) < lengthPrefixSize+tagSize {
 		return nil, ErrMalformed
 	}
-	if len(blob) > headerSize+MaxPlaintextSize+paddingBlock+lengthPrefixSize+overhead {
-		return nil, ErrTooLarge
-	}
-	if !hasMagic(blob) {
-		return nil, ErrUnknownFormat
-	}
-
-	off := len(magic)
-	p := Params{
-		Time:      binary.BigEndian.Uint32(blob[off:]),
-		MemoryKiB: binary.BigEndian.Uint32(blob[off+4:]),
-		Threads:   blob[off+8],
-	}
-	off += 9
-	if err := p.validate(); err != nil {
-		return nil, err
-	}
-	salt := blob[off : off+saltSize]
-	off += saltSize
-	nonce := blob[off : off+nonceSize]
-	header := blob[:headerSize]
-	ciphertext := blob[headerSize:]
-
-	key, err := deriveKey(passphrase, salt, p)
+	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
 		return nil, err
 	}
-	defer key.Destroy()
-
-	aead, err := chacha20poly1305.NewX(key.Bytes())
-	if err != nil {
-		return nil, err
-	}
-
-	framed, err := securemem.New(len(ciphertext) - overhead)
+	framed, err := securemem.New(len(ciphertext) - tagSize)
 	if err != nil {
 		return nil, err
 	}
 	defer framed.Destroy()
 
-	opened, err := aead.Open(framed.Full()[:0], nonce, ciphertext, header)
+	opened, err := aead.Open(framed.Full()[:0], nonce, ciphertext, aad)
 	if err != nil {
-		return nil, ErrDecrypt
+		return nil, errAuth
 	}
 	if len(opened) > 0 && &opened[0] != &framed.Full()[0] {
 		// Should not happen (capacity is exact), but never leave a copy behind.
@@ -227,87 +399,9 @@ func Decrypt(blob, passphrase []byte) (*securemem.Buffer, error) {
 	if n > len(buf)-lengthPrefixSize {
 		return nil, ErrMalformed
 	}
-	result, err := securemem.FromBytes(buf[lengthPrefixSize : lengthPrefixSize+n])
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-func deriveKey(passphrase, salt []byte, p Params) (*securemem.Buffer, error) {
-	raw := argon2.IDKey(passphrase, salt, p.Time, p.MemoryKiB, p.Threads, keySize)
-	defer securemem.Wipe(raw)
-	return securemem.FromBytes(raw)
+	return securemem.FromBytes(buf[lengthPrefixSize : lengthPrefixSize+n])
 }
 
 func roundUp(n, block int) int {
 	return ((n + block - 1) / block) * block
-}
-
-// Armor encodes a binary vault as copy-paste friendly text.
-func Armor(blob []byte) string {
-	enc := base64.StdEncoding.EncodeToString(blob)
-	var sb strings.Builder
-	sb.Grow(len(enc) + len(enc)/armorWidth + len(armorBegin) + len(armorEnd) + 4)
-	sb.WriteString(armorBegin)
-	sb.WriteByte('\n')
-	for len(enc) > armorWidth {
-		sb.WriteString(enc[:armorWidth])
-		sb.WriteByte('\n')
-		enc = enc[armorWidth:]
-	}
-	if len(enc) > 0 {
-		sb.WriteString(enc)
-		sb.WriteByte('\n')
-	}
-	sb.WriteString(armorEnd)
-	sb.WriteByte('\n')
-	return sb.String()
-}
-
-// Dearmor decodes text produced by Armor. It tolerates missing armor lines,
-// extra whitespace and line breaks inserted by editors or messengers.
-func Dearmor(text []byte) ([]byte, error) {
-	s := string(text)
-	for _, begin := range []string{armorBegin, legacyArmorBegin} {
-		if i := strings.Index(s, begin); i >= 0 {
-			s = s[i+len(begin):]
-			break
-		}
-	}
-	for _, end := range []string{armorEnd, legacyArmorEnd} {
-		if i := strings.Index(s, end); i >= 0 {
-			s = s[:i]
-			break
-		}
-	}
-	clean := strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
-			return -1
-		}
-		return r
-	}, s)
-	if clean == "" {
-		return nil, ErrMalformed
-	}
-	blob, err := base64.StdEncoding.DecodeString(clean)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
-	}
-	if !hasMagic(blob) {
-		return nil, ErrUnknownFormat
-	}
-	return blob, nil
-}
-
-// IsArmorEnd reports whether line is the closing armor line.
-func IsArmorEnd(line []byte) bool {
-	trimmed := string(bytes.TrimSpace(line))
-	return trimmed == armorEnd || trimmed == legacyArmorEnd
-}
-
-// hasMagic reports whether blob starts with the current or the legacy magic.
-// Both have the same length, so the header layout is identical.
-func hasMagic(blob []byte) bool {
-	return bytes.HasPrefix(blob, []byte(magic)) || bytes.HasPrefix(blob, []byte(legacyMagic))
 }

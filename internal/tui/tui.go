@@ -148,6 +148,18 @@ func (u *UI) Error(s string) { fmt.Fprintln(u.out, " "+u.Bad("× "+s)) }
 // Prompt prints an input prompt without a newline.
 func (u *UI) Prompt(s string) { fmt.Fprint(u.out, "   "+u.Accent("►")+" "+s) }
 
+// QR prints QR code lines (from qrcode.Terminal). Light modules are drawn as
+// blocks, so colors are forced to white on black whatever the terminal theme.
+func (u *UI) QR(lines []string) {
+	for _, l := range lines {
+		if u.color {
+			fmt.Fprintln(u.out, "  \x1b[97;40m"+l+ansiReset)
+		} else {
+			fmt.Fprintln(u.out, "  "+l)
+		}
+	}
+}
+
 // Rule prints a horizontal separator, optionally with a label.
 func (u *UI) Rule(label string) {
 	if label == "" {

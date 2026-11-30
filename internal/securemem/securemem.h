@@ -25,6 +25,7 @@ extern "C" {
 #define SM_ERR_EOF -3
 #define SM_ERR_TOO_LONG -4
 #define SM_ERR_ENCODING -5
+#define SM_ERR_UNSUPPORTED -6
 
 // Allocates at least `size` zeroed bytes. `*locked` is set to 1 when the
 // memory could be locked in RAM. Returns NULL on failure.
@@ -55,6 +56,18 @@ int sm_enable_vt(void);
 
 // Restores the terminal mode if sm_read_secret was interrupted (e.g. Ctrl+C).
 void sm_restore_terminal(void);
+
+// Windows clipboard (native Win32 API). On other systems these functions
+// return SM_ERR_UNSUPPORTED and the Go side uses the system tools instead.
+//
+// sm_clipboard_write puts UTF-8 text on the clipboard as Unicode text and
+// marks it as excluded from Windows clipboard history and cloud sync.
+int sm_clipboard_write(const unsigned char* data, size_t len);
+
+// sm_clipboard_clear_if_equal empties the clipboard only if it still holds
+// exactly `data` (so text the user copied later is never removed).
+// Returns 1 if cleared, 0 if the content differs, or a negative error.
+int sm_clipboard_clear_if_equal(const unsigned char* data, size_t len);
 
 #ifdef __cplusplus
 }

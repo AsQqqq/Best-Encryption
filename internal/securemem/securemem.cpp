@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 #if defined(_WIN32)
@@ -486,6 +487,138 @@ void sm_restore_terminal(void) {
     if (g_saved_valid.exchange(false)) {
         tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_termios);
     }
+}
+
+#endif
+
+// ---------------------------------------------------------------------------
+// Clipboard (Windows only; other systems use pbcopy / wl-copy / xclip)
+// ---------------------------------------------------------------------------
+
+#if defined(_WIN32)
+
+namespace {
+
+// Adds a registered clipboard format holding a DWORD 0. Used for the
+// documented "CanIncludeInClipboardHistory" and "CanUploadToCloudClipboard"
+// flags, which keep secrets out of Win+V history and cloud sync.
+void set_clipboard_flag(const wchar_t* name) {
+    const UINT format = RegisterClipboardFormatW(name);
+    if (format == 0) {
+        return;
+    }
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (mem == nullptr) {
+        return;
+    }
+    DWORD* value = static_cast<DWORD*>(GlobalLock(mem));
+    if (value == nullptr) {
+        GlobalFree(mem);
+        return;
+    }
+    *value = 0;
+    GlobalUnlock(mem);
+    if (SetClipboardData(format, mem) == nullptr) {
+        GlobalFree(mem);
+    }
+}
+
+}  // namespace
+
+int sm_clipboard_write(const unsigned char* data, size_t len) {
+    if (data == nullptr && len > 0) {
+        return SM_ERR_ARG;
+    }
+    int wideLen = 0;
+    if (len > 0) {
+        wideLen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(data),
+                                      static_cast<int>(len), nullptr, 0);
+        if (wideLen <= 0) {
+            return SM_ERR_ENCODING;
+        }
+    }
+
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (static_cast<SIZE_T>(wideLen) + 1) * sizeof(wchar_t));
+    if (mem == nullptr) {
+        return SM_ERR_IO;
+    }
+    wchar_t* text = static_cast<wchar_t*>(GlobalLock(mem));
+    if (text == nullptr) {
+        GlobalFree(mem);
+        return SM_ERR_IO;
+    }
+    if (wideLen > 0) {
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reinterpret_cast<const char*>(data),
+                            static_cast<int>(len), text, wideLen);
+    }
+    text[wideLen] = L'\0';
+    GlobalUnlock(mem);
+
+    if (!OpenClipboard(nullptr)) {
+        GlobalFree(mem);
+        return SM_ERR_IO;
+    }
+    EmptyClipboard();
+    if (SetClipboardData(CF_UNICODETEXT, mem) == nullptr) {
+        CloseClipboard();
+        GlobalFree(mem);
+        return SM_ERR_IO;
+    }
+    // After SetClipboardData succeeds the system owns `mem`.
+    set_clipboard_flag(L"CanIncludeInClipboardHistory");
+    set_clipboard_flag(L"CanUploadToCloudClipboard");
+    CloseClipboard();
+    return SM_OK;
+}
+
+int sm_clipboard_clear_if_equal(const unsigned char* data, size_t len) {
+    if (data == nullptr && len > 0) {
+        return SM_ERR_ARG;
+    }
+    if (!OpenClipboard(nullptr)) {
+        return SM_ERR_IO;
+    }
+    bool equal = false;
+    HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+    if (handle != nullptr) {
+        const wchar_t* text = static_cast<const wchar_t*>(GlobalLock(handle));
+        if (text != nullptr) {
+            const int wideLen = static_cast<int>(wcslen(text));
+            const int need = wideLen == 0 ? 0
+                                          : WideCharToMultiByte(CP_UTF8, 0, text, wideLen, nullptr, 0,
+                                                                nullptr, nullptr);
+            if (need >= 0 && static_cast<size_t>(need) == len) {
+                if (need == 0) {
+                    equal = true;
+                } else {
+                    std::vector<char> current(static_cast<std::size_t>(need));
+                    WideCharToMultiByte(CP_UTF8, 0, text, wideLen, current.data(), need, nullptr, nullptr);
+                    equal = std::memcmp(current.data(), data, len) == 0;
+                    secure_wipe(current.data(), current.size());
+                }
+            }
+            GlobalUnlock(handle);
+        }
+    }
+    if (equal) {
+        EmptyClipboard();
+    }
+    CloseClipboard();
+    return equal ? 1 : 0;
+}
+
+#else
+
+int sm_clipboard_write(const unsigned char* data, size_t len) {
+    (void)data;
+    (void)len;
+    return SM_ERR_UNSUPPORTED;
+}
+
+int sm_clipboard_clear_if_equal(const unsigned char* data, size_t len) {
+    (void)data;
+    (void)len;
+    return SM_ERR_UNSUPPORTED;
 }
 
 #endif

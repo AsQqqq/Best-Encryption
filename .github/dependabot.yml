@@ -1,0 +1,21 @@
+# Weekly update pull requests for Go modules (golang.org/x/crypto and others)
+# and for the GitHub Actions used in the workflows. Every update is tested by
+# ci.yml before it can be merged.
+
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

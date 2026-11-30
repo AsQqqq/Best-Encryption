@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -27,7 +28,7 @@ const (
 	// How many times the user may retype a mismatching phrase.
 	maxPassphraseAttempts = 3
 
-	// Maximum size of a vault file / pasted vault accepted for decryption.
+	// Maximum size of a vault or share file / pasted text.
 	maxVaultTextSize = 4*vault.MaxPlaintextSize/3 + 64*1024
 )
 
@@ -47,12 +48,11 @@ func (a *app) readPlaintext(path string) ([]byte, error) {
 	return a.readBlock(false, vault.MaxPlaintextSize)
 }
 
-func (a *app) readVaultText(path string) ([]byte, error) {
-	if path != "" {
-		return readFileLimited(path, maxVaultTextSize)
-	}
-	a.ui.Hint("Paste the vault (BEGIN ... END block), or type / drag & drop")
-	a.ui.Hint("the path to a .vault file and press Enter twice.")
+// readArmored reads armored text: pasted (one or more BEGIN ... END blocks)
+// or the path to a file typed or dragged into the terminal.
+func (a *app) readArmored(what string) ([]byte, error) {
+	a.ui.Hint(fmt.Sprintf("Paste the %s (BEGIN ... END block), or type / drag & drop", what))
+	a.ui.Hint("the path to the file and press Enter twice.")
 	a.ui.Println()
 	block, err := a.readBlock(true, maxVaultTextSize)
 	if err != nil {
@@ -60,7 +60,7 @@ func (a *app) readVaultText(path string) ([]byte, error) {
 	}
 	if !bytes.ContainsRune(block, '\n') {
 		if p := cleanPath(string(block)); isRegularFile(p) {
-			a.ui.Success("Reading vault file " + p)
+			a.ui.Success("Reading file " + p)
 			return readFileLimited(p, maxVaultTextSize)
 		}
 	}
@@ -68,7 +68,7 @@ func (a *app) readVaultText(path string) ([]byte, error) {
 }
 
 // readBlock reads lines until an empty line or EOF. Leading empty lines are
-// skipped. When stopAtArmorEnd is set, the closing vault line also ends input.
+// skipped. When stopAtArmorEnd is set, an END armor line also ends input.
 func (a *app) readBlock(stopAtArmorEnd bool, limit int) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.Grow(4096)
@@ -125,6 +125,22 @@ func (a *app) confirm(prompt string) (bool, error) {
 	return false, nil
 }
 
+// readInt asks for a whole number in [min, max].
+func (a *app) readInt(prompt string, min, max int) (int, error) {
+	for {
+		a.ui.Prompt(fmt.Sprintf("%s [%d-%d]: ", prompt, min, max))
+		line, err := a.readLine()
+		if err != nil {
+			return 0, err
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(line))
+		if err == nil && n >= min && n <= max {
+			return n, nil
+		}
+		a.ui.Error(fmt.Sprintf("Please enter a number from %d to %d.", min, max))
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Seed phrase input
 // ---------------------------------------------------------------------------
@@ -159,11 +175,12 @@ func (a *app) readPassphrase(prompt string) (*securemem.Buffer, error) {
 	return securemem.FromBytes(content)
 }
 
-// readNewPassphrase asks for a new seed phrase twice, shows a strength meter
-// and warns about weak phrases.
-func (a *app) readNewPassphrase() (*securemem.Buffer, error) {
+// readNewPassphrase asks for a new seed phrase twice and shows a strength
+// meter. warnWeak asks for confirmation of weak phrases (skipped when a key
+// file adds its own strength).
+func (a *app) readNewPassphrase(warnWeak bool) (*securemem.Buffer, error) {
 	a.ui.Hint("One line, anything you like: words, symbols, any language.")
-	a.ui.Hint("It is the ONLY key. Every character, space and letter case matters.")
+	a.ui.Hint("Every character, space and letter case matters.")
 	a.ui.Println()
 
 	for attempt := 1; ; attempt++ {
@@ -183,7 +200,8 @@ func (a *app) readNewPassphrase() (*securemem.Buffer, error) {
 		level, verdict := passphraseStrength(first.Bytes())
 		a.ui.Meter("strength", level, verdict)
 
-		if runes := utf8.RuneCount(first.Bytes()); runes < minRecommendedPassphraseRunes || level <= 1 {
+		runes := utf8.RuneCount(first.Bytes())
+		if warnWeak && (runes < minRecommendedPassphraseRunes || level <= 1) {
 			a.ui.Warn(fmt.Sprintf("This phrase is weak (%d characters). Anyone who gets the vault", runes))
 			a.ui.Warn("could guess it. Use 5+ unrelated words or 16+ mixed characters.")
 			if a.interactive {
@@ -243,6 +261,16 @@ func readFileLimited(path string, limit int) ([]byte, error) {
 	return data, nil
 }
 
+// openKeyFile hashes a key file from disk without loading it into memory.
+func openKeyFile(path string) (*vault.KeyFile, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return vault.ReadKeyFile(f)
+}
+
 func writeFile(path string, data []byte, force bool) error {
 	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	if !force {
@@ -272,6 +300,12 @@ func isRegularFile(path string) bool {
 	}
 	st, err := os.Stat(path)
 	return err == nil && st.Mode().IsRegular()
+}
+
+// numberedPath turns "wallet" or "wallet.share" into "wallet-2-of-5.share".
+func numberedPath(base string, i, n int, ext string) string {
+	base = strings.TrimSuffix(base, ext)
+	return fmt.Sprintf("%s-%d-of-%d%s", base, i, n, ext)
 }
 
 // cleanPath turns a typed or drag-and-dropped path into a usable one:

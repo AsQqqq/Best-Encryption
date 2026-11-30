@@ -171,6 +171,47 @@ func EnableVirtualTerminal() bool {
 	return C.sm_enable_vt() == 1
 }
 
+// ErrUnsupported is returned by native functions not available on this OS.
+var ErrUnsupported = errors.New("not supported on this system")
+
+// ClipboardWrite puts UTF-8 text on the Windows clipboard, excluded from
+// clipboard history and cloud sync. Other systems return ErrUnsupported.
+func ClipboardWrite(data []byte) error {
+	var ptr *C.uchar
+	if len(data) > 0 {
+		ptr = (*C.uchar)(unsafe.Pointer(&data[0]))
+	}
+	switch C.sm_clipboard_write(ptr, C.size_t(len(data))) {
+	case C.SM_OK:
+		return nil
+	case C.SM_ERR_UNSUPPORTED:
+		return ErrUnsupported
+	case C.SM_ERR_ENCODING:
+		return ErrEncoding
+	default:
+		return errors.New("could not access the clipboard")
+	}
+}
+
+// ClipboardClearIfEqual empties the Windows clipboard if it still holds
+// exactly data. It reports whether the clipboard was cleared.
+func ClipboardClearIfEqual(data []byte) (bool, error) {
+	var ptr *C.uchar
+	if len(data) > 0 {
+		ptr = (*C.uchar)(unsafe.Pointer(&data[0]))
+	}
+	switch rc := C.sm_clipboard_clear_if_equal(ptr, C.size_t(len(data))); {
+	case rc == 1:
+		return true, nil
+	case rc == 0:
+		return false, nil
+	case rc == C.SM_ERR_UNSUPPORTED:
+		return false, ErrUnsupported
+	default:
+		return false, errors.New("could not access the clipboard")
+	}
+}
+
 // RestoreTerminal re-enables terminal echo if a hidden read was interrupted.
 func RestoreTerminal() {
 	C.sm_restore_terminal()
