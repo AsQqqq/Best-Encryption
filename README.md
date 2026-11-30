@@ -6,10 +6,10 @@ Without the exact seed phrase a vault cannot be decrypted — even with full kno
 
 | | |
 | --- | --- |
-| 💻 Desktop app | [github.com/AsQqqq/Best-Encryption](https://github.com/AsQqqq/Best-Encryption) |
-| 🔐 Try the bot in Telegram | [@best_encryption_bot](https://t.me/best_encryption_bot) |
-| 🤖 Telegram bot source | [github.com/AsQqqq/Best-Encryption-Bot](https://github.com/AsQqqq/Best-Encryption-Bot) |
-| 👨‍💻 Developer | [@danilka_pikaso](https://t.me/danilka_pikaso) |
+| Desktop app | [github.com/AsQqqq/Best-Encryption](https://github.com/AsQqqq/Best-Encryption) |
+| Try the bot in Telegram | [@best_encryption_bot](https://t.me/best_encryption_bot) |
+| Telegram bot source | [github.com/AsQqqq/Best-Encryption-Bot](https://github.com/AsQqqq/Best-Encryption-Bot) |
+| Developer | [@danilka_pikaso](https://t.me/danilka_pikaso) |
 
 ## Download
 
