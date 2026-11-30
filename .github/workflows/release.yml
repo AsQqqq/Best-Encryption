@@ -1,0 +1,124 @@
+# Builds Best Encryption for macOS, Linux and Windows on every push to main
+# and publishes the binaries as a regular (non-draft) GitHub release.
+#
+# Version: v1.0.<run number>, e.g. v1.0.7. The tag is created automatically.
+
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Never run two releases at the same time; queued pushes run one by one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION: v1.0.${{ github.run_number }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: macos-universal
+            runner: macos-latest
+          - target: linux-amd64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04
+          - target: windows-amd64
+            runner: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install cross compilers
+        if: matrix.target == 'linux-arm64' || matrix.target == 'windows-amd64'
+        run: |
+          sudo apt-get update
+          case "${{ matrix.target }}" in
+            linux-arm64)   sudo apt-get install -y --no-install-recommends g++-aarch64-linux-gnu ;;
+            windows-amd64) sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64 ;;
+          esac
+
+      - name: Vet
+        if: matrix.target == 'linux-amd64'
+        run: go vet ./...
+
+      - name: Build
+        run: |
+          case "${{ matrix.target }}" in
+            macos-universal) make macos          VERSION="$VERSION" ;;
+            linux-amd64)     make ci-linux-amd64 VERSION="$VERSION" ;;
+            linux-arm64)     make ci-linux-arm64 VERSION="$VERSION" ;;
+            windows-amd64)   make windows-amd64  VERSION="$VERSION" ;;
+          esac
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="bestencryption-${{ matrix.target }}"
+          mkdir -p "pkg/$name" out
+          case "${{ matrix.target }}" in
+            macos-universal) bin="dist/macos/bestencryption" ;;
+            windows-amd64)   bin="dist/windows-amd64/bestencryption.exe" ;;
+            *)               bin="dist/${{ matrix.target }}/bestencryption" ;;
+          esac
+          cp "$bin" README.md LICENSE "pkg/$name/"
+          if [ "${{ matrix.target }}" = "windows-amd64" ]; then
+            (cd pkg && zip -r "../out/$name.zip" "$name")
+          else
+            chmod +x "pkg/$name/$(basename "$bin")"
+            tar -C pkg -czf "out/$name.tar.gz" "$name"
+          fi
+          ls -l out
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download builds
+        uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd out
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$VERSION" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Best Encryption $VERSION" \
+            --generate-notes \
+            --latest

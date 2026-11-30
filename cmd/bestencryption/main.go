@@ -32,6 +32,9 @@ import (
 
 const appName = "bestencryption"
 
+// version is set at build time: go build -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
 type options struct {
 	in    string
 	out   string
@@ -103,6 +106,9 @@ func (a *app) run(args []string) error {
 	case "help", "-h", "-help", "--help":
 		printUsage(os.Stdout)
 		return nil
+	case "version", "-v", "-version", "--version":
+		fmt.Println(appName, version)
+		return nil
 	default:
 		printUsage(os.Stderr)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -132,6 +138,7 @@ Usage:
   %[1]s                     interactive terminal UI
   %[1]s encrypt [flags]     encrypt pasted text or a file
   %[1]s decrypt [flags]     decrypt a pasted vault or a vault file
+  %[1]s version             print the version
 
 Flags:
   -in FILE    read input from FILE instead of pasting it

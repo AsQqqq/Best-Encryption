@@ -14,12 +14,20 @@
 #   make native     plain build for the current machine (e.g. on a Linux box)
 #   make vet        static checks for the host platform
 #   make clean      remove build output
+#
+# CI targets (used by .github/workflows/release.yml on Ubuntu runners):
+#   make ci-linux-amd64   static Linux x64 binary with the system GCC
+#   make ci-linux-arm64   static Linux arm64 binary with aarch64-linux-gnu GCC
+#
+# Set the version shown by "bestencryption version":
+#   make macos VERSION=v1.0.0
 
 APP        := bestencryption
 PKG        := ./cmd/bestencryption
 DIST       := dist
+VERSION    ?= dev
 GOFLAGS    := -trimpath
-LDFLAGS    := -s -w
+LDFLAGS    := -s -w -X main.version=$(VERSION)
 
 MACOS_MIN  := 11.0
 MAC_CC     := clang
@@ -31,7 +39,8 @@ WIN_CXX    := x86_64-w64-mingw32-g++
 ZIG        := zig
 
 .PHONY: all macos windows linux native darwin-arm64 darwin-amd64 windows-amd64 \
-	linux-amd64 linux-arm64 deps vet clean check-mingw check-zig
+	linux-amd64 linux-arm64 ci-linux-amd64 ci-linux-arm64 deps vet clean \
+	check-mingw check-zig
 
 all: macos windows linux
 
@@ -88,6 +97,17 @@ check-zig:
 # (on Linux: needs gcc/g++ or clang, e.g. apt install build-essential).
 native:
 	CGO_ENABLED=1 go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(DIST)/native/$(APP) $(PKG)
+
+# Static glibc builds on Ubuntu (apt: build-essential, g++-aarch64-linux-gnu).
+# The program uses no NSS/DNS functions, so static glibc is safe here.
+ci-linux-amd64:
+	CGO_ENABLED=1 GOOS=linux GOARCH=amd64 CC=gcc CXX=g++ \
+	go build $(GOFLAGS) -ldflags "$(LDFLAGS) -extldflags=-static" -o $(DIST)/linux-amd64/$(APP) $(PKG)
+
+ci-linux-arm64:
+	CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
+	CC=aarch64-linux-gnu-gcc CXX=aarch64-linux-gnu-g++ \
+	go build $(GOFLAGS) -ldflags "$(LDFLAGS) -extldflags=-static" -o $(DIST)/linux-arm64/$(APP) $(PKG)
 
 deps:
 	go mod tidy
