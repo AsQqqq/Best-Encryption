@@ -1,0 +1,30 @@
+# Build output
+/dist/
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.a
+*.test
+*.out
+/bestencryption
+
+# Encrypted vaults and decrypted secrets must never end up in git
+*.vault
+*.secret
+*.decrypted
+
+# Go tooling
+/vendor/
+coverage.*
+*.prof
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
