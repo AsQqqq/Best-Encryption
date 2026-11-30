@@ -4,9 +4,16 @@ Encrypt seed words (or any text) with a seed phrase of your choice. Fully offlin
 
 Without the exact seed phrase a vault cannot be decrypted — even with full knowledge of this source code.
 
+| | |
+| --- | --- |
+| 💻 Desktop app | [github.com/AsQqqq/Best-Encryption](https://github.com/AsQqqq/Best-Encryption) |
+| 🔐 Try the bot in Telegram | [@best_encryption_bot](https://t.me/best_encryption_bot) |
+| 🤖 Telegram bot source | [github.com/AsQqqq/Best-Encryption-Bot](https://github.com/AsQqqq/Best-Encryption-Bot) |
+| 👨‍💻 Developer | [@danilka_pikaso](https://t.me/danilka_pikaso) |
+
 ## Download
 
-Get the latest build from the **Releases** page:
+Get the latest build from [**Releases**](https://github.com/AsQqqq/Best-Encryption/releases/latest):
 
 | System | File |
 | --- | --- |
@@ -54,7 +61,7 @@ Scriptable mode:
 - **Memory:** secrets are kept in locked memory (C++ layer), wiped after use; core dumps are disabled.
 - **Self-check:** every new vault is decrypted once before it is shown to you.
 
-Vaults are plain text (`BEGIN/END BEST ENCRYPTION VAULT`), safe to store anywhere.
+Vaults are plain text (`BEGIN/END BEST ENCRYPTION VAULT`), safe to store anywhere. They are fully compatible with [Best Encryption Bot](https://github.com/AsQqqq/Best-Encryption-Bot).
 
 > ⚠️ All security is in your seed phrase. Use a long, unique one (5+ random words). If you forget it, the data is gone — there is no recovery.
 
@@ -77,4 +84,4 @@ Every push to `main` builds all platforms via GitHub Actions and publishes a rel
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) · made by [@danilka_pikaso](https://t.me/danilka_pikaso)
